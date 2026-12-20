@@ -256,8 +256,8 @@ export default function App() {
     return { ...stored, [initialUnit.id]: initialSectors };
   });
   const [realEmployees, setRealEmployees] = useState<Employee[]>([]);
-  const [startDate, setStartDate] = useState<string>('2026-12-21');
-  const [endDate, setEndDate] = useState<string>('2026-12-27');
+  const [startDate, setStartDate] = useState<string>(() => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10));
+  const [endDate, setEndDate] = useState<string>(() => { const d = new Date(); d.setDate(d.getDate() + 6); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); });
 
   // Demo isolated state
   const [demoState, setDemoState] = useState<{
@@ -503,26 +503,7 @@ export default function App() {
       : null;
     if (unitScopeIssue) return;
 
-    if (bundle.operatingHoursImported.length > 0 && targetUnit) {
-      const currentHours = targetUnit.operatingHours || [];
-      const merged = currentHours.map((h) => {
-        const imp = bundle.operatingHoursImported.find((oh) => oh.dayType === h.dayType);
-        if (!imp) return h;
-        return {
-          ...h,
-          openTime: imp.openTime,
-          closeTime: imp.closeTime,
-          isClosed: imp.isClosed,
-          closesNextDay: imp.closeTime <= imp.openTime,
-          notes: 'Importado da aba Funcionamento',
-        };
-      });
-      handleUpdateOperatingHours(targetUnit.id, merged);
-    }
-
-    if (targetUnit) {
-      syncRealSectorsWithImport(bundle, rows, targetUnit);
-    }
+    // A leitura e o mapeamento são pré-visualização: configurações operacionais só mudam após confirmação explícita.
   }
 
   function handleUpdateMappingAndRows(
@@ -541,9 +522,7 @@ export default function App() {
         )
       : null;
     if (unitScopeIssue) return;
-    if (workbook && targetUnit) {
-      syncRealSectorsWithImport(workbook, rows, targetUnit);
-    }
+    // Setores e demanda importados aguardam a confirmação da importação.
   }
 
   function handleUpdateSingleImportedRow(rowIndex: number, patch: Partial<ImportedEmployeeRow>) {
@@ -568,22 +547,39 @@ export default function App() {
     });
   }
 
-  function handleConfirmImportToRoster(mode: 'replace' | 'append') {
+  function handleConfirmImportToRoster(mode: 'replace' | 'append'): { imported: number; skipped: number } {
     setDataMode('real');
     const targetUnit = realUnits.find((u) => u.id === selectedRealUnitId) || realUnits[0];
     const validRows = importedRows.filter((r) => r.status === 'valid');
-    if (!targetUnit || validRows.length === 0) return;
+    if (!targetUnit || validRows.length === 0) return { imported: 0, skipped: validRows.length };
     const unitScopeIssue = getImportUnitScopeIssue(
       [...importedRows, ...(workbook?.demandsImported || []), ...(workbook?.operatingHoursImported || [])],
       targetUnit.name
     );
-    if (unitScopeIssue) return;
+    if (unitScopeIssue) return { imported: 0, skipped: validRows.length };
 
+    if (workbook?.operatingHoursImported.length) {
+      const mergedHours = (targetUnit.operatingHours || []).map((hour) => {
+        const imported = workbook.operatingHoursImported.find((item) => item.dayType === hour.dayType);
+        return imported ? { ...hour, openTime: imported.openTime, closeTime: imported.closeTime, isClosed: imported.isClosed, closesNextDay: imported.closeTime <= imported.openTime, notes: 'Importado da aba Funcionamento' } : hour;
+      });
+      handleUpdateOperatingHours(targetUnit.id, mergedHours);
+    }
     const unitSectors = realSectorsByUnit[targetUnit.id] || buildDefaultSectors(targetUnit);
     const sectorMap = new Map(unitSectors.map((s) => [normalizeText(s.name), s]));
     const newSectors = [...unitSectors];
 
-    const converted: Employee[] = validRows.map((row, idx) => {
+    const rosterForUnit = realEmployees.filter((employee) => employee.unitId === targetUnit.id);
+    const existingCodes = new Set(rosterForUnit.map((employee) => normalizeText(employee.registrationCode || '')).filter((code) => code && !code.startsWith('tmp-')));
+    const existingFallback = new Set(rosterForUnit.map((employee) => normalizeText(employee.fullName) + '|' + normalizeText(employee.sectorName || '')));
+    const rowsToImport = mode === 'append' ? validRows.filter((row) => {
+      const code = normalizeText(row.registrationCode || '');
+      if (code && !code.startsWith('tmp-')) return !existingCodes.has(code);
+      return !existingFallback.has(normalizeText(row.fullName) + '|' + normalizeText(row.sectorName));
+    }) : validRows;
+    if (rowsToImport.length === 0) return { imported: 0, skipped: validRows.length };
+
+    const converted: Employee[] = rowsToImport.map((row, idx) => {
       const secKey = normalizeText(row.sectorName);
       let sec = sectorMap.get(secKey);
       if (!sec) {
@@ -635,7 +631,11 @@ export default function App() {
     });
 
     updateRealSectorsForUnit(targetUnit.id, newSectors);
-    setRealEmployees((prev) => (mode === 'replace' ? converted : [...prev, ...converted]));
+    if (workbook) syncRealSectorsWithImport(workbook, validRows, targetUnit);
+    setRealEmployees((prev) => mode === 'replace'
+      ? [...prev.filter((employee) => employee.unitId !== targetUnit.id), ...converted]
+      : [...prev, ...converted]);
+    return { imported: converted.length, skipped: mode === 'append' ? validRows.length - rowsToImport.length : 0 };
   }
 
   function executeOptimizerRun(params: {
@@ -741,6 +741,10 @@ export default function App() {
 
   function handleGenerateScale() {
     if (!selectedUnit) return;
+    const startMs = Date.parse(activeStartDate + 'T12:00:00Z');
+    const endMs = Date.parse(activeEndDate + 'T12:00:00Z');
+    const requestedDays = Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs ? 0 : Math.floor((endMs - startMs) / 86400000) + 1;
+    if (requestedDays < 1 || requestedDays > 35) return;
     const sourceLabel =
       workbook?.fileName && realEmployees.some((e) => e.id.startsWith('emp-imp-'))
         ? workbook.fileName
