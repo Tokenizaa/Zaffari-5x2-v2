@@ -64,7 +64,7 @@ interface GeneratePageProps {
   ) => void;
   onUpdateSingleImportedRow: (rowIndex: number, patch: Partial<ImportedEmployeeRow>) => void;
   onDeleteImportedRow: (rowIndex: number) => void;
-  onConfirmImportToRoster: (mode: 'replace' | 'append') => void;
+  onConfirmImportToRoster: (mode: 'replace' | 'append') => { imported: number; skipped: number };
   onRunDemoGeneration: () => void;
   onClearDemo: () => void;
   onGenerateScale: () => void;
@@ -229,6 +229,13 @@ export function GeneratePage({
     const rows = workbook.sheets[selectedSheetName] || [];
     const extracted = extractEmployeesFromRows(rows, nextMap, selectedUnit?.name || '');
     onUpdateMappingAndRows(selectedSheetName, nextMap, extracted);
+  }
+
+  function confirmRosterImport(mode: 'replace' | 'append') {
+    const estimated = importedRows.filter((row) => row.status === 'valid' && row.breakAutoEstimated).length;
+    if (estimated > 0 && !window.confirm(estimated + ' colaborador(es) receberam intervalo estimado automaticamente. Confirme que esses valores foram revisados e estão corretos antes de importar.')) return null;
+    if (mode === 'replace' && !window.confirm('Substituir os colaboradores cadastrados nesta unidade pelos ' + importSummary.validCount + ' registros válidos da planilha? Os registros de outras unidades serão preservados.')) return null;
+    return onConfirmImportToRoster(mode);
   }
 
   function applyQuickRange(days: number) {
@@ -484,9 +491,7 @@ export function GeneratePage({
           <div className="flex items-start gap-2 p-3 rounded-md border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-950 dark:text-amber-200">
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>
-              O intervalo selecionado possui {rawRequestedDays} dias. O motor limita a geração a 35 dias por execução (5 semanas): serão processados os dias de{' '}
-              <strong className="font-mono">{datesPreview[0]}</strong> até{' '}
-              <strong className="font-mono">{datesPreview[datesPreview.length - 1]}</strong>.
+              O intervalo selecionado possui {rawRequestedDays} dias. A geração está bloqueada: selecione um período válido de até 35 dias (5 semanas). Nenhum dia será descartado silenciosamente.
             </span>
           </div>
         )}
@@ -599,7 +604,7 @@ export function GeneratePage({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".xlsx,.xls,.csv"
+            accept=".xlsx,.csv"
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -898,7 +903,7 @@ export function GeneratePage({
                         <td className="py-2 px-3">
                           {row.status === 'valid' ? (
                             <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium whitespace-nowrap">
-                              <CheckCircle2 className="w-3.5 h-3.5" /> OK
+                              <CheckCircle2 className="w-3.5 h-3.5" /> {row.breakAutoEstimated ? 'OK · intervalo estimado' : 'OK'}
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 text-red-700 dark:text-red-400 font-medium">
@@ -928,10 +933,9 @@ export function GeneratePage({
                 type="button"
                 disabled={importSummary.validCount === 0 || Boolean(importUnitScopeIssue)}
                 onClick={() => {
-                  onConfirmImportToRoster('append');
-                  setImportFeedback(
-                    `${importSummary.validCount} colaborador(es) adicionados ao quadro da sessão.`
-                  );
+                  const result = confirmRosterImport('append');
+                  if (!result) return;
+                  setImportFeedback(result.imported + ' colaborador(es) adicionados; ' + result.skipped + ' duplicado(s) ignorado(s).');
                 }}
                 className="px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md disabled:opacity-40"
               >
@@ -941,10 +945,9 @@ export function GeneratePage({
                 type="button"
                 disabled={importSummary.validCount === 0 || Boolean(importUnitScopeIssue)}
                 onClick={() => {
-                  onConfirmImportToRoster('replace');
-                  setImportFeedback(
-                    `Quadro da sessão atualizado com ${importSummary.validCount} colaborador(es) válidos da planilha.`
-                  );
+                  const result = confirmRosterImport('replace');
+                  if (!result) return;
+                  setImportFeedback('Quadro desta unidade substituído: ' + result.imported + ' colaborador(es) importados.');
                 }}
                 className="px-4 py-2 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 dark:bg-blue-700 dark:hover:bg-blue-600 rounded-md disabled:opacity-40"
               >
@@ -974,7 +977,7 @@ export function GeneratePage({
         <button
           type="button"
           onClick={onGenerateScale}
-          disabled={!canGenerate}
+          disabled={!canGenerate || rawRequestedDays < 1 || rawRequestedDays > 35}
           className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-900 hover:bg-blue-800 dark:bg-blue-700 dark:hover:bg-blue-600 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
         >
           <Play className="w-4 h-4 fill-current" />
